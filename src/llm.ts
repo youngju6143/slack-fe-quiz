@@ -46,10 +46,14 @@ const SCHEMA = {
   propertyOrdering: ["score", "summary", "strengths", "improvements", "script"],
 };
 
+/** Gemini 쪽에서 난 오류 (로그에서 Slack 오류와 구분하려고) */
+export class GeminiError extends Error {}
+
 /** 503(과부하)·429(한도 초과)처럼 잠시 후 다시 시도하면 되는 오류 */
-export class TransientGeminiError extends Error {}
+export class TransientGeminiError extends GeminiError {}
 
 const MAX_ATTEMPTS = 5;
+const REQUEST_TIMEOUT_MS = 90_000;
 
 export async function gradeAnswer(
   question: string,
@@ -71,7 +75,7 @@ export async function gradeAnswer(
     } catch (e) {
       if (!(e instanceof TransientGeminiError)) throw e;
       lastError = e;
-      console.warn(`${model} 사용 불가, 다음 모델로 넘어갑니다: ${e.message}`);
+      console.warn(`[gemini] ${model} 사용 불가, 다음 모델로 넘어갑니다: ${e.message}`);
     }
   }
   throw lastError!;
@@ -99,26 +103,42 @@ async function callGemini(
   });
 
   for (let attempt = 1; ; attempt++) {
-    const res = await fetch(url, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-goog-api-key": env("GEMINI_API_KEY"),
-      },
-      body,
-    });
+    // 5s → 10s → 20s → 40s (+ 지터)
+    const backoff = 5_000 * 2 ** (attempt - 1) + Math.random() * 1_000;
+
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": env("GEMINI_API_KEY"),
+        },
+        body,
+        // 상시 서버라서 응답이 안 오면 채점 큐 전체가 멈추지 않도록 끊어줌
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
+    } catch (e) {
+      // 네트워크 오류·타임아웃도 잠시 후 다시 시도하면 되는 오류로 취급
+      if (attempt < MAX_ATTEMPTS) {
+        await new Promise((r) => setTimeout(r, backoff));
+        continue;
+      }
+      throw new TransientGeminiError(
+        `Gemini 요청 실패 (${model}): ${(e as Error).message}`,
+      );
+    }
 
     const transient = res.status === 429 || res.status >= 500;
     if (transient && attempt < MAX_ATTEMPTS) {
-      // 5s → 10s → 20s → 40s (+ 지터), Retry-After 헤더가 있으면 그 값을 우선
+      // Retry-After 헤더가 있으면 그 값을 우선
       const retryAfter = Number(res.headers.get("retry-after")) * 1000;
-      const backoff = 5_000 * 2 ** (attempt - 1) + Math.random() * 1_000;
       await new Promise((r) => setTimeout(r, retryAfter || backoff));
       continue;
     }
     if (!res.ok) {
       const msg = `Gemini API 오류 ${res.status} (${model}): ${await res.text()}`;
-      throw transient ? new TransientGeminiError(msg) : new Error(msg);
+      throw transient ? new TransientGeminiError(msg) : new GeminiError(msg);
     }
 
     const data = (await res.json()) as {
@@ -126,7 +146,11 @@ async function callGemini(
     };
     const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
     if (!text)
-      throw new Error(`Gemini 응답이 비어 있어요: ${JSON.stringify(data)}`);
-    return JSON.parse(text) as Grade;
+      throw new GeminiError(`Gemini 응답이 비어 있어요: ${JSON.stringify(data)}`);
+    try {
+      return JSON.parse(text) as Grade;
+    } catch {
+      throw new GeminiError(`Gemini 응답을 JSON으로 읽지 못했어요 (${model}): ${text.slice(0, 200)}`);
+    }
   }
 }
