@@ -1,4 +1,4 @@
-// 수동 실행용: 최근 4일 질문 스레드를 한 번 훑어 채점하고 종료. `npm run grade`
+// 수동 실행용: 최근 4일 안에 답글이 달린 질문 스레드를 한 번 훑어 채점하고 종료. `npm run grade`
 import { sweep } from '../grade.js';
 import { log } from '../log.js';
 

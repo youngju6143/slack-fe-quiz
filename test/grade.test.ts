@@ -21,7 +21,9 @@ let geminiCalls: number;
 const s = slack as any;
 s.auth.test = async () => ({ ok: true, bot_id: 'B_ME', user_id: 'U_ME' });
 s.conversations.replies = async () => ({ messages: thread });
-s.conversations.history = async () => ({ messages: [{ ...thread[0], reply_count: thread.length - 1 }] });
+s.conversations.history = async () => ({
+  messages: [{ ...thread[0], reply_count: thread.length - 1, latest_reply: thread.slice(1).map((m) => m.ts).sort().at(-1) }],
+});
 s.chat.postMessage = async (args: any) => {
   posted.push(args);
   thread.push({ ...BOT, ts: now(), text: args.text, metadata: args.metadata });
@@ -36,10 +38,12 @@ globalThis.fetch = (async () => {
 }) as typeof fetch;
 
 const Q_TS = now();
+const A_TS = now(); // 답변 ts는 채점 기간(최근 4일) 안이어야 함
+const OLD_TS = (Date.now() / 1000 - 30 * 86_400).toFixed(6);
 beforeEach(() => {
   thread = [
     { ...BOT, ts: Q_TS, text: '질문', metadata: { event_type: QUESTION_EVENT, event_payload: { index: 0, question: '이벤트 루프?' } } },
-    { user: 'U_A', ts: '1.000001', text: '답변 A' },
+    { user: 'U_A', ts: A_TS, text: '답변 A' },
     { user: 'U_B', ts: '1.000002', text: '   ' }, // 빈 답변
     { bot_id: 'B_OTHER', ts: '1.000003', text: '다른 봇' },
   ];
@@ -52,7 +56,7 @@ test('사람 답변만 채점하고, 같은 스레드를 여러 번 넣어도 �
   const results = await Promise.all([enqueueThread(Q_TS), enqueueThread(Q_TS), enqueueThread(Q_TS)]);
   assert.equal(posted.length, 1);
   assert.equal(posted[0].thread_ts, Q_TS);
-  assert.deepEqual(posted[0].metadata, { event_type: GRADE_EVENT, event_payload: { answer_ts: '1.000001' } });
+  assert.deepEqual(posted[0].metadata, { event_type: GRADE_EVENT, event_payload: { answer_ts: A_TS } });
   assert.match(posted[0].text, /^<@U_A> \*점수: 80 \/ 100\*/);
   assert.equal(results[0].graded, 1);
 
@@ -80,4 +84,19 @@ test('Gemini 400(영구 오류)은 채점 메시지 없이 실패로 남아 다�
   const r2 = await sweep();
   assert.equal(r2.graded, 1);
   assert.equal(posted.length, 1);
+});
+
+test('오래된 질문이라도 최근 답변이면 채점 (정기 점검 포함)', async () => {
+  thread[0] = { ...thread[0], ts: OLD_TS };
+  const r = await sweep();
+  assert.equal(r.graded, 1);
+  assert.equal(posted[0].thread_ts, OLD_TS);
+});
+
+test('채점 기간보다 오래된 답변은 채점하지 않음', async () => {
+  thread[0] = { ...thread[0], ts: OLD_TS };
+  thread[1] = { ...thread[1], ts: (Number(OLD_TS) + 1).toFixed(6) };
+  await enqueueThread(OLD_TS);
+  assert.equal(posted.length, 0);
+  assert.equal(geminiCalls, 0);
 });

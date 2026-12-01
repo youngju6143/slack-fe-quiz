@@ -13,6 +13,7 @@ export type Msg = {
   bot_id?: string;
   subtype?: string;
   reply_count?: number;
+  latest_reply?: string;
   metadata?: Meta;
 };
 
